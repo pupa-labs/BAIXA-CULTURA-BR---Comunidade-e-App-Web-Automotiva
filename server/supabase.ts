@@ -30,6 +30,24 @@ export function getServerSupabaseAdmin(): SupabaseClient | null {
   return cachedAdminClient;
 }
 
+export function createUserScopedSupabaseClient(accessToken: string): SupabaseClient | null {
+  const effectiveAnonKey = (process.env.SUPABASE_ANON_KEY || anonKey).trim();
+  if (!supabaseUrl.trim() || !effectiveAnonKey || !accessToken.trim()) {
+    return null;
+  }
+  return createClient(supabaseUrl, effectiveAnonKey, {
+    auth: {
+      autoRefreshToken: false,
+      persistSession: false,
+    },
+    global: {
+      headers: {
+        Authorization: `Bearer ${accessToken.trim()}`,
+      },
+    },
+  });
+}
+
 export interface PlatformCounts {
   users: number;
   proUsers: number;

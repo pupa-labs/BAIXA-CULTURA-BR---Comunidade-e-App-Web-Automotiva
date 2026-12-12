@@ -31,6 +31,7 @@ interface AuthContextValue {
     state: string;
   }) => Promise<{ error: string | null }>;
   signOut: () => Promise<void>;
+  refreshProfile: () => Promise<void>;
 }
 
 const AuthContext = createContext<AuthContextValue | null>(null);
@@ -40,6 +41,16 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [user, setUser] = useState<User | null>(null);
   const [profile, setProfile] = useState<MemberProfile | null>(null);
   const [loading, setLoading] = useState<boolean>(isSupabaseConfigured);
+
+  const loadProfileForUser = async (userId: string): Promise<MemberProfile | null> => {
+    if (!supabase) return null;
+    const { data } = await supabase
+      .from('profiles')
+      .select('id, username, full_name, bio, city, state, avatar_url, role, is_verified, is_pro')
+      .eq('id', userId)
+      .maybeSingle();
+    return (data as MemberProfile | null) ?? null;
+  };
 
   useEffect(() => {
     const client = supabase;
@@ -51,13 +62,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     let mounted = true;
 
     const loadProfile = async (userId: string) => {
-      const { data } = await client
-        .from('profiles')
-        .select('id, username, full_name, bio, city, state, avatar_url, role, is_verified, is_pro')
-        .eq('id', userId)
-        .maybeSingle();
+      const next = await loadProfileForUser(userId);
       if (mounted) {
-        setProfile((data as MemberProfile | null) ?? null);
+        setProfile(next);
       }
     };
 
@@ -128,7 +135,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (error) {
       return { error: error.message };
     }
-    if (data.user) {
+    // O trigger handle_new_user() cria o perfil automaticamente; sincroniza apenas se já houver sessão ativa.
+    if (data.user && data.session) {
       await supabase.from('profiles').upsert({
         id: data.user.id,
         full_name: params.fullName,
@@ -146,6 +154,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setProfile(null);
   };
 
+  const refreshProfile = async () => {
+    if (!user) return;
+    const next = await loadProfileForUser(user.id);
+    setProfile(next);
+  };
+
   return (
     <AuthContext.Provider
       value={{
@@ -157,6 +171,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         signIn,
         signUp,
         signOut,
+        refreshProfile,
       }}
     >
       {children}
