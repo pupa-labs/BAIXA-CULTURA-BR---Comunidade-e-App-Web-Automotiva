@@ -1,0 +1,8 @@
+{
+  "name": "BAIXA CULTURA BR",
+  "description": "Plataforma automotiva nacional, originária de Minas Gerais. Mais que carros. Uma cultura sobre rodas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
