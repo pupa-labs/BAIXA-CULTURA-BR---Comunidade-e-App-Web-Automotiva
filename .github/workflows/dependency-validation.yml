@@ -13,10 +13,15 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: dependency-validation-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   validate:
     name: Instalar e validar projeto
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
       - name: Baixar codigo
@@ -26,7 +31,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
-          cache: npm
 
       - name: Gerar package-lock.json
         run: npm install --package-lock-only --no-audit --no-fund
@@ -42,8 +46,32 @@ jobs:
 
       - name: Registrar auditoria de seguranca
         run: |
-          npm audit --json > npm-audit.json || true
-          node -e "const a=require('./npm-audit.json'); console.log(JSON.stringify(a.metadata?.vulnerabilities || {}, null, 2))"
+          npm audit --json > npm-audit.json || audit_exit_code=$?
+
+          node -e '
+            const fs = require("node:fs");
+
+            try {
+              const report = JSON.parse(
+                fs.readFileSync("npm-audit.json", "utf8")
+              );
+
+              const vulnerabilities =
+                report.metadata?.vulnerabilities || {};
+
+              console.log("Resultado da auditoria:");
+              console.log(JSON.stringify(vulnerabilities, null, 2));
+
+              if (report.error) {
+                console.log("Aviso:", report.error.summary || report.error.message);
+              }
+            } catch (error) {
+              console.log("Nao foi possivel interpretar o relatorio JSON.");
+              console.log(error.message);
+            }
+          '
+
+          echo "Codigo de saida do npm audit: ${audit_exit_code:-0}"
 
       - name: Disponibilizar arquivos de validacao
         if: always()
