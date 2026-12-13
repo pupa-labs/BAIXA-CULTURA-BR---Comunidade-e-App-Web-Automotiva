@@ -7,6 +7,7 @@ on:
       - fix/deploy-dependencies-hardening
     paths:
       - "package.json"
+      - "package-lock.json"
       - ".github/workflows/dependency-validation.yml"
   workflow_dispatch:
 
@@ -32,10 +33,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Gerar package-lock.json
-        run: npm install --package-lock-only --no-audit --no-fund
-
-      - name: Instalar dependencias sem legacy-peer-deps
+      - name: Validar lockfile e instalar dependencias
         run: npm ci --no-audit --no-fund
 
       - name: Verificar build
@@ -63,10 +61,15 @@ jobs:
               console.log(JSON.stringify(vulnerabilities, null, 2));
 
               if (report.error) {
-                console.log("Aviso:", report.error.summary || report.error.message);
+                console.log(
+                  "Aviso:",
+                  report.error.summary || report.error.message
+                );
               }
             } catch (error) {
-              console.log("Nao foi possivel interpretar o relatorio JSON.");
+              console.log(
+                "Nao foi possivel interpretar o relatorio JSON."
+              );
               console.log(error.message);
             }
           '
