@@ -1,88 +1,87 @@
-
 name: Validacao de dependencias
 
 on:
-  push:
-    branches:
-      - fix/deploy-dependencies-hardening
-    paths:
-      - "package.json"
-      - "package-lock.json"
-      - ".github/workflows/dependency-validation.yml"
-  workflow_dispatch:
+push:
+branches:
+- fix/deploy-dependencies-hardening
+paths:
+- "package.json"
+- "package-lock.json"
+- ".github/workflows/dependency-validation.yml"
+workflow_dispatch:
 
 permissions:
-  contents: read
+contents: read
 
 concurrency:
-  group: dependency-validation-${{ github.ref }}
-  cancel-in-progress: true
+group: dependency-validation-${{ github.ref }}
+cancel-in-progress: true
 
 jobs:
-  validate:
-    name: Instalar e validar projeto
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+validate:
+name: Instalar e validar projeto
+runs-on: ubuntu-latest
+timeout-minutes: 20
 
-    steps:
-      - name: Baixar codigo
-        uses: actions/checkout@v4
+steps:
+  - name: Baixar codigo
+    uses: actions/checkout@v5
 
-      - name: Configurar Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
+  - name: Configurar Node.js
+    uses: actions/setup-node@v5
+    with:
+      node-version: 22
 
-      - name: Validar lockfile e instalar dependencias
-        run: npm ci --no-audit --no-fund
+  - name: Validar lockfile e instalar dependencias
+    run: npm ci --no-audit --no-fund
 
-      - name: Verificar build
-        run: npm run build
+  - name: Verificar build
+    run: npm run build
 
-      - name: Verificar TypeScript
-        run: npm run lint
+  - name: Verificar TypeScript
+    run: npm run lint
 
-      - name: Registrar auditoria de seguranca
-        run: |
-          npm audit --json > npm-audit.json || audit_exit_code=$?
+  - name: Registrar auditoria de seguranca
+    run: |
+      npm audit --json > npm-audit.json || audit_exit_code=$?
 
-          node -e '
-            const fs = require("node:fs");
+      node -e '
+        const fs = require("node:fs");
 
-            try {
-              const report = JSON.parse(
-                fs.readFileSync("npm-audit.json", "utf8")
-              );
+        try {
+          const report = JSON.parse(
+            fs.readFileSync("npm-audit.json", "utf8")
+          );
 
-              const vulnerabilities =
-                report.metadata?.vulnerabilities || {};
+          const vulnerabilities =
+            report.metadata?.vulnerabilities || {};
 
-              console.log("Resultado da auditoria:");
-              console.log(JSON.stringify(vulnerabilities, null, 2));
+          console.log("Resultado da auditoria:");
+          console.log(JSON.stringify(vulnerabilities, null, 2));
 
-              if (report.error) {
-                console.log(
-                  "Aviso:",
-                  report.error.summary || report.error.message
-                );
-              }
-            } catch (error) {
-              console.log(
-                "Nao foi possivel interpretar o relatorio JSON."
-              );
-              console.log(error.message);
-            }
-          '
+          if (report.error) {
+            console.log(
+              "Aviso:",
+              report.error.summary || report.error.message
+            );
+          }
+        } catch (error) {
+          console.log(
+            "Nao foi possivel interpretar o relatorio JSON."
+          );
+          console.log(error.message);
+        }
+      '
 
-          echo "Codigo de saida do npm audit: ${audit_exit_code:-0}"
+      echo "Codigo de saida do npm audit: ${audit_exit_code:-0}"
 
-      - name: Disponibilizar arquivos de validacao
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: resultado-validacao-dependencias
-          path: |
-            package-lock.json
-            npm-audit.json
-          if-no-files-found: warn
-          retention-days: 7
+  - name: Disponibilizar arquivos de validacao
+    if: always()
+    uses: actions/upload-artifact@v5
+    with:
+      name: resultado-validacao-dependencias
+      path: |
+        package-lock.json
+        npm-audit.json
+      if-no-files-found: warn
+      retention-days: 7
