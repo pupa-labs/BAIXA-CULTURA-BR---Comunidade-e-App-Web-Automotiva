@@ -1,4 +1,5 @@
-name: Validacao de dependencias
+
+name: Validacao de dependencias e PWA
 
 on:
   push:
@@ -7,6 +8,10 @@ on:
     paths:
       - "package.json"
       - "package-lock.json"
+      - "vite.config.ts"
+      - "index.html"
+      - "src/main.tsx"
+      - "src/lib/pwaState.ts"
       - ".github/workflows/dependency-validation.yml"
 
   workflow_dispatch:
@@ -20,7 +25,7 @@ concurrency:
 
 jobs:
   validate:
-    name: Instalar e validar projeto
+    name: Validar projeto e PWA
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -33,7 +38,7 @@ jobs:
         with:
           node-version: 22
 
-      - name: Validar lockfile e instalar dependencias
+      - name: Instalar dependencias
         run: npm ci --no-audit --no-fund
 
       - name: Verificar build
@@ -41,6 +46,67 @@ jobs:
 
       - name: Verificar TypeScript
         run: npm run lint
+
+      - name: Verificar arquivos PWA gerados
+        run: |
+          set -eu
+
+          test -s dist/sw.js
+          test -s dist/manifest.webmanifest
+          test -s dist/index.html
+
+          node --input-type=module <<'NODE'
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const manifestPath = 'dist/manifest.webmanifest';
+          const manifest = JSON.parse(
+            fs.readFileSync(manifestPath, 'utf8')
+          );
+
+          const required = [
+            'name',
+            'short_name',
+            'start_url',
+            'scope',
+            'display',
+            'icons'
+          ];
+
+          for (const key of required) {
+            if (!manifest[key]) {
+              throw new Error(
+                `Campo obrigatorio ausente no manifesto: ${key}`
+              );
+            }
+          }
+
+          if (!Array.isArray(manifest.icons) ||
+              manifest.icons.length === 0) {
+            throw new Error('Manifesto sem icones.');
+          }
+
+          for (const icon of manifest.icons) {
+            const iconPath = path.join(
+              'dist',
+              icon.src.replace(/^\/+/, '')
+            );
+
+            if (!fs.existsSync(iconPath)) {
+              throw new Error(
+                `Icone nao encontrado: ${icon.src}`
+              );
+            }
+          }
+
+          console.log('Manifesto PWA valido.');
+          console.log('Nome:', manifest.name);
+          console.log('Inicio:', manifest.start_url);
+          console.log('Escopo:', manifest.scope);
+          console.log('Exibicao:', manifest.display);
+          console.log('Quantidade de icones:', manifest.icons.length);
+          console.log('Service Worker gerado.');
+          NODE
 
       - name: Registrar auditoria de seguranca
         run: |
@@ -80,9 +146,10 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v5
         with:
-          name: resultado-validacao-dependencias
+          name: auditoria-pwa-baixa-cultura-br
           path: |
             package-lock.json
             npm-audit.json
+            dist/
           if-no-files-found: warn
           retention-days: 7
