@@ -12,6 +12,7 @@ on:
       - "index.html"
       - "src/main.tsx"
       - "src/lib/pwaState.ts"
+      - "src/assets/aistudio/**"
       - ".github/workflows/dependency-validation.yml"
 
   workflow_dispatch:
@@ -47,7 +48,7 @@ jobs:
       - name: Verificar TypeScript
         run: npm run lint
 
-      - name: Verificar arquivos PWA gerados
+      - name: Verificar arquivos e precache PWA
         run: |
           set -eu
 
@@ -60,6 +61,8 @@ jobs:
           import path from 'node:path';
 
           const manifestPath = 'dist/manifest.webmanifest';
+          const swPath = 'dist/sw.js';
+
           const manifest = JSON.parse(
             fs.readFileSync(manifestPath, 'utf8')
           );
@@ -99,13 +102,46 @@ jobs:
             }
           }
 
+          const requiredOfflineImages = [
+            '1000314803_6d90bbf1.png',
+            '1000314846_07b284b0.png'
+          ];
+
+          const sw = fs.readFileSync(swPath, 'utf8');
+
+          for (const filename of requiredOfflineImages) {
+            const imagePath = path.join(
+              'dist',
+              'assets',
+              'aistudio',
+              filename
+            );
+
+            if (!fs.existsSync(imagePath)) {
+              throw new Error(
+                `Imagem obrigatoria nao encontrada: ${imagePath}`
+              );
+            }
+
+            if (!sw.includes(filename)) {
+              throw new Error(
+                `Imagem ausente do precache do Service Worker: ${filename}`
+              );
+            }
+
+            console.log(
+              `Imagem confirmada no precache: ${filename}`
+            );
+          }
+
           console.log('Manifesto PWA valido.');
           console.log('Nome:', manifest.name);
           console.log('Inicio:', manifest.start_url);
           console.log('Escopo:', manifest.scope);
           console.log('Exibicao:', manifest.display);
           console.log('Quantidade de icones:', manifest.icons.length);
-          console.log('Service Worker gerado.');
+          console.log('Service Worker gerado e validado.');
+          console.log('Imagens essenciais offline aprovadas.');
           NODE
 
       - name: Registrar auditoria de seguranca
