@@ -6,7 +6,12 @@ import type { AuthLookupPort } from './authService.ts';
 import type { CommentRecord, CommentServicePort } from './commentService.ts';
 import type { PostRecord, PostServicePort } from './postService.ts';
 import type { ModerationReportRecord, ReportServicePort } from './reportService.ts';
-import type { ShareServicePort } from './shareService.ts';
+import {
+  type ShareAdminClientLike,
+  type ShareServicePort,
+  createSupabaseSharePort,
+  parseRegisterPostShareRpcResult,
+} from './shareService.ts';
 import type { StoragePort } from './storageService.ts';
 import type { VehicleHistoryRecord, VehicleRecord, VehicleServicePort } from './vehicleService.ts';
 
@@ -894,3 +899,280 @@ test('10. Validação de entradas inválidas, denúncia duplicada e moderação 
     assert.equal(harness.getAuditLogs()[0]?.action, 'moderation_resolved');
   });
 });
+
+test('11. Compartilhamento via createSupabaseSharePort usa exclusivamente RPC do usuário e bloqueia qualquer fallback service_role', async () => {
+  const shareSet = new Set<string>();
+  let totalShares = 2;
+  let adminPostSharesAccessCount = 0;
+  let rpcCalls = 0;
+  let lastTokenSeen: string | null = null;
+  let nextRpcResponse:
+    | { data: unknown; error: unknown }
+    | ((args: { target_post_id: string; target_channel: string }) => {
+        data: unknown;
+        error: unknown;
+      }) = ({ target_post_id }) => {
+    const key = `${target_post_id}:${lastTokenSeen}`;
+    if (shareSet.has(key)) {
+      return { data: [{ shares_count: totalShares, recorded: false }], error: null };
+    }
+    shareSet.add(key);
+    totalShares += 1;
+    return { data: [{ shares_count: totalShares, recorded: true }], error: null };
+  };
+  let userClientAvailable = true;
+
+  const adminClient: ShareAdminClientLike = {
+    from(table: string) {
+      if (table === 'post_shares') {
+        adminPostSharesAccessCount += 1;
+        throw new Error('service_role não deve acessar post_shares diretamente');
+      }
+      return {
+        select() {
+          return {
+            eq(_col: string, id: string) {
+              return {
+                async maybeSingle() {
+                  if (id === POST_ACTIVE) {
+                    return {
+                      data: { id: POST_ACTIVE, status: 'active', shares_count: totalShares },
+                      error: null,
+                    };
+                  }
+                  if (id === POST_REMOVED) {
+                    return {
+                      data: { id: POST_REMOVED, status: 'removed', shares_count: 0 },
+                      error: null,
+                    };
+                  }
+                  return { data: null, error: null };
+                },
+              };
+            },
+          };
+        },
+      };
+    },
+  };
+
+  const realSharePort = createSupabaseSharePort({
+    getAdminClient: () => adminClient,
+    createUserClient: (token: string) => {
+      if (!userClientAvailable) return null;
+      lastTokenSeen = token;
+      return {
+        async rpc(fn: string, args: { target_post_id: string; target_channel: string }) {
+          assert.equal(fn, 'register_post_share');
+          rpcCalls += 1;
+          return typeof nextRpcResponse === 'function' ? nextRpcResponse(args) : nextRpcResponse;
+        },
+      };
+    },
+  });
+
+  const authPort: AuthLookupPort = {
+    async getUserByToken(token: string) {
+      if (token === 'token-a') return { id: USER_A };
+      if (token === 'token-b') return { id: USER_B };
+      return null;
+    },
+    async getProfileAuthMeta(userId: string) {
+      return { role: 'member', is_verified: userId === USER_A, is_pro: false };
+    },
+  };
+
+  const app = createApiApp({
+    authPort,
+    sharePort: realSharePort,
+    isConfiguredOverride: () => true,
+  });
+
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', () => resolve()));
+  const { port } = server.address() as AddressInfo;
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Usuário não autenticado e token inválido rejeitados (401) sem chamar RPC
+    const noAuth = await fetch(`${baseUrl}/api/community/posts/${POST_ACTIVE}/share`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ channel: 'link' }),
+    });
+    assert.equal(noAuth.status, 401);
+
+    const invalidToken = await fetch(`${baseUrl}/api/community/posts/${POST_ACTIVE}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-invalido',
+      },
+      body: JSON.stringify({ channel: 'link' }),
+    });
+    assert.equal(invalidToken.status, 401);
+    assert.equal(rpcCalls, 0);
+
+    // 2. Bloqueia envio de profile_id / recorded / shares_count pelo cliente
+    const tamperProfile = await fetch(`${baseUrl}/api/community/posts/${POST_ACTIVE}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-b',
+      },
+      body: JSON.stringify({ channel: 'link', profile_id: USER_A }),
+    });
+    assert.equal(tamperProfile.status, 400);
+    assert.equal(rpcCalls, 0);
+
+    // 3. Usuário autenticado registra compartilhamento via RPC e duplicado respeita idempotência
+    const first = await fetch(`${baseUrl}/api/community/posts/${POST_ACTIVE}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-b',
+      },
+      body: JSON.stringify({ channel: 'native' }),
+    });
+    assert.equal(first.status, 200);
+    assert.equal(lastTokenSeen, 'token-b');
+    assert.deepEqual(await first.json(), {
+      postId: POST_ACTIVE,
+      sharesCount: 3,
+      recorded: true,
+    });
+
+    const dup = await fetch(`${baseUrl}/api/community/posts/${POST_ACTIVE}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-b',
+      },
+      body: JSON.stringify({ channel: 'native' }),
+    });
+    assert.equal(dup.status, 200);
+    assert.deepEqual(await dup.json(), {
+      postId: POST_ACTIVE,
+      sharesCount: 3,
+      recorded: false,
+    });
+    assert.equal(rpcCalls, 2);
+
+    // 4. Erro da RPC usa mapDatabaseError e não aciona fallback administrativo
+    nextRpcResponse = {
+      data: null,
+      error: { code: '42501', message: 'permission denied for function register_post_share' },
+    };
+    const rpcPermErr = await fetch(`${baseUrl}/api/community/posts/${POST_ACTIVE}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-a',
+      },
+      body: JSON.stringify({ channel: 'link' }),
+    });
+    assert.equal(rpcPermErr.status, 403);
+    assert.equal(rpcCalls, 3);
+
+    // 5. Rate limit da trigger no banco (P0001) é preservado via mapDatabaseError sem fallback
+    nextRpcResponse = {
+      data: null,
+      error: {
+        code: 'P0001',
+        message: 'Limite temporário de compartilhamentos atingido. Aguarde alguns minutos.',
+      },
+    };
+    const rpcRateLimit = await fetch(`${baseUrl}/api/community/posts/${POST_ACTIVE}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-a',
+      },
+      body: JSON.stringify({ channel: 'link' }),
+    });
+    assert.equal(rpcRateLimit.status, 409);
+    const rateBody = (await rpcRateLimit.json()) as { code: string; error: string };
+    assert.equal(rateBody.code, 'CONFLICT');
+    assert.match(rateBody.error, /Limite temporário/);
+    assert.equal(rpcCalls, 4);
+
+    // 6. Respostas inválidas da RPC retornam erro de integração controlado (502) sem retentativa ou fallback
+    const malformedPayloads: unknown[] = [
+      null,
+      [],
+      [{ shares_count: 1, recorded: true }, { shares_count: 2, recorded: false }],
+      [{ shares_count: -1, recorded: true }],
+      [{ shares_count: 1.5, recorded: true }],
+      [{ shares_count: '3', recorded: true }],
+      [{ shares_count: 3, recorded: 'true' }],
+      [{ shares_count: 3 }],
+      [{ recorded: true }],
+    ];
+    for (const badPayload of malformedPayloads) {
+      assert.throws(() => parseRegisterPostShareRpcResult(badPayload), {
+        statusCode: 502,
+        code: 'INTERNAL_ERROR',
+      });
+    }
+
+    nextRpcResponse = { data: [{ shares_count: 'invalido', recorded: true }], error: null };
+    const badRpcHttp = await fetch(`${baseUrl}/api/community/posts/${POST_ACTIVE}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-a',
+      },
+      body: JSON.stringify({ channel: 'link' }),
+    });
+    assert.equal(badRpcHttp.status, 502);
+    assert.equal(rpcCalls, 5);
+
+    // 7. Cliente Supabase do usuário indisponível retorna 503 controlado sem fallback
+    userClientAvailable = false;
+    const noClientHttp = await fetch(`${baseUrl}/api/community/posts/${POST_ACTIVE}/share`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: 'Bearer token-a',
+      },
+      body: JSON.stringify({ channel: 'link' }),
+    });
+    assert.equal(noClientHttp.status, 503);
+    const noClientBody = (await noClientHttp.json()) as { code: string };
+    assert.equal(noClientBody.code, 'SERVICE_UNAVAILABLE');
+    assert.equal(rpcCalls, 5);
+
+    // Garante que nenhuma consulta ou escrita direta em post_shares ocorreu via service_role
+    assert.equal(adminPostSharesAccessCount, 0);
+  } finally {
+    await new Promise<void>((resolve, reject) =>
+      server.close((err) => (err ? reject(err) : resolve())),
+    );
+  }
+});
+
+test('12. Rate limit HTTP da rota de compartilhamento retorna 429 RATE_LIMITED ao exceder janela', async () => {
+  await withServer(async (baseUrl) => {
+    let lastStatus = 0;
+    let lastCode = '';
+    for (let i = 0; i < 36; i += 1) {
+      const res = await fetch(`${baseUrl}/api/community/posts/${POST_ACTIVE}/share`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: 'Bearer token-b',
+        },
+        body: JSON.stringify({ channel: 'link' }),
+      });
+      lastStatus = res.status;
+      if (res.status === 429) {
+        const body = (await res.json()) as { code: string };
+        lastCode = body.code;
+        break;
+      }
+    }
+    assert.equal(lastStatus, 429);
+    assert.equal(lastCode, 'RATE_LIMITED');
+  });
+});
+

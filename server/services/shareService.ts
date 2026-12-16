@@ -21,8 +21,91 @@ export interface ShareServicePort {
   }): Promise<{ sharesCount: number; recorded: boolean }>;
 }
 
-export function createSupabaseSharePort(): ShareServicePort {
-  const admin = getServerSupabaseAdmin();
+export interface RpcClientLike {
+  rpc(
+    fn: string,
+    args: { target_post_id: string; target_channel: string },
+  ): PromiseLike<{ data: unknown; error: unknown }>;
+}
+
+export interface ShareAdminClientLike {
+  from(table: string): {
+    select(columns: string): {
+      eq(column: string, value: string): {
+        maybeSingle(): PromiseLike<{ data: unknown; error: unknown }>;
+      };
+    };
+  };
+}
+
+export interface ShareSupabaseDeps {
+  getAdminClient?: () => ShareAdminClientLike | null;
+  createUserClient?: (accessToken: string) => RpcClientLike | null;
+}
+
+export function parseRegisterPostShareRpcResult(data: unknown): {
+  sharesCount: number;
+  recorded: boolean;
+} {
+  let row: unknown = data;
+
+  if (Array.isArray(data)) {
+    if (data.length !== 1) {
+      throw new ServiceError(
+        502,
+        'INTERNAL_ERROR',
+        'Resposta inválida do serviço de banco ao registrar compartilhamento.',
+      );
+    }
+    row = data[0];
+  }
+
+  if (typeof row !== 'object' || row === null || Array.isArray(row)) {
+    throw new ServiceError(
+      502,
+      'INTERNAL_ERROR',
+      'Resposta inválida do serviço de banco ao registrar compartilhamento.',
+    );
+  }
+
+  const record = row as Record<string, unknown>;
+  if (
+    !Object.prototype.hasOwnProperty.call(record, 'shares_count') ||
+    !Object.prototype.hasOwnProperty.call(record, 'recorded')
+  ) {
+    throw new ServiceError(
+      502,
+      'INTERNAL_ERROR',
+      'Resposta incompleta do serviço de banco ao registrar compartilhamento.',
+    );
+  }
+
+  const sharesCount = record.shares_count;
+  const recorded = record.recorded;
+
+  if (typeof sharesCount !== 'number' || !Number.isInteger(sharesCount) || sharesCount < 0) {
+    throw new ServiceError(
+      502,
+      'INTERNAL_ERROR',
+      'Contador de compartilhamentos inválido retornado pelo banco.',
+    );
+  }
+
+  if (typeof recorded !== 'boolean') {
+    throw new ServiceError(
+      502,
+      'INTERNAL_ERROR',
+      'Indicador de registro inválido retornado pelo banco.',
+    );
+  }
+
+  return { sharesCount, recorded };
+}
+
+export function createSupabaseSharePort(deps?: ShareSupabaseDeps): ShareServicePort {
+  const getAdmin = deps?.getAdminClient ?? getServerSupabaseAdmin;
+  const createUserClient = deps?.createUserClient ?? createUserScopedSupabaseClient;
+  const admin = getAdmin();
   if (!admin) {
     throw new ServiceError(503, 'SERVICE_UNAVAILABLE', 'Supabase não configurado no servidor.');
   }
@@ -43,77 +126,55 @@ export function createSupabaseSharePort(): ShareServicePort {
         } | null) ?? null
       );
     },
-    async executeRegisterPostShare({ postId, userId, channel, accessToken }) {
-      // Caminho preferencial: executa a RPC SECURITY INVOKER da migração 002 com o JWT do usuário
-      const userClient = createUserScopedSupabaseClient(accessToken);
-      if (userClient) {
-        const { data, error } = await userClient.rpc('register_post_share', {
-          target_post_id: postId,
-          target_channel: channel,
-        });
-        if (error) throw mapDatabaseError(error, 'Falha ao registrar compartilhamento.');
-        const row = Array.isArray(data) ? data[0] : data;
-        if (row && typeof row.shares_count === 'number') {
-          return {
-            sharesCount: row.shares_count,
-            recorded: Boolean(row.recorded),
-          };
-        }
-      }
-
-      // Fallback seguro apenas no servidor caso VITE_SUPABASE_ANON_KEY não esteja no ambiente
-      const fiveMinutesAgo = new Date(Date.now() - 5 * 60 * 1000).toISOString();
-      const { count: recentCount, error: rateErr } = await admin
-        .from('post_shares')
-        .select('post_id', { count: 'exact', head: true })
-        .eq('profile_id', userId)
-        .gte('created_at', fiveMinutesAgo);
-      if (rateErr) throw mapDatabaseError(rateErr, 'Falha ao validar limite de compartilhamentos.');
-      if ((recentCount ?? 0) >= 20) {
+    async executeRegisterPostShare({ postId, channel, accessToken }) {
+      const cleanToken = accessToken.trim();
+      if (!cleanToken) {
         throw new ServiceError(
-          429,
-          'RATE_LIMITED',
-          'Limite temporário de compartilhamentos atingido. Aguarde alguns minutos.',
+          401,
+          'UNAUTHORIZED',
+          'Sessão do usuário ausente para registrar compartilhamento.',
         );
       }
 
-      const { data: existingShare, error: checkErr } = await admin
-        .from('post_shares')
-        .select('post_id')
-        .eq('post_id', postId)
-        .eq('profile_id', userId)
-        .maybeSingle();
-      if (checkErr) throw mapDatabaseError(checkErr, 'Falha ao verificar compartilhamento.');
-
-      let recorded = false;
-      if (!existingShare) {
-        const { error: insertErr } = await admin
-          .from('post_shares')
-          .upsert(
-            {
-              post_id: postId,
-              profile_id: userId,
-              share_channel: channel,
-            },
-            { onConflict: 'post_id,profile_id', ignoreDuplicates: true },
-          );
-        if (insertErr) throw mapDatabaseError(insertErr, 'Falha ao registrar compartilhamento.');
-        recorded = true;
+      const userClient = createUserClient(cleanToken);
+      if (!userClient) {
+        throw new ServiceError(
+          503,
+          'SERVICE_UNAVAILABLE',
+          'Cliente Supabase do usuário indisponível. Verifique a configuração da chave anônima no servidor.',
+        );
       }
 
-      const { data: postRow } = await admin
-        .from('posts')
-        .select('shares_count')
-        .eq('id', postId)
-        .single();
+      let rpcResult: { data: unknown; error: unknown };
+      try {
+        rpcResult = await userClient.rpc('register_post_share', {
+          target_post_id: postId,
+          target_channel: channel,
+        });
+      } catch (err) {
+        throw mapDatabaseError(err, 'Falha ao registrar compartilhamento.');
+      }
 
-      return {
-        sharesCount: Number(postRow?.shares_count ?? 0),
-        recorded,
-      };
+      if (rpcResult.error) {
+        throw mapDatabaseError(rpcResult.error, 'Falha ao registrar compartilhamento.');
+      }
+
+      return parseRegisterPostShareRpcResult(rpcResult.data);
     },
   };
 }
+
+const FORBIDDEN_SHARE_KEYS = [
+  'shares_count',
+  'sharesCount',
+  'profile_id',
+  'profileId',
+  'user_id',
+  'userId',
+  'post_id',
+  'postId',
+  'recorded',
+] as const;
 
 export async function registerCommunityPostShare(
   actor: AuthenticatedActor,
@@ -126,13 +187,17 @@ export async function registerCommunityPostShare(
   }
 
   const rawObj =
-    rawInput && typeof rawInput === 'object' ? (rawInput as Record<string, unknown>) : {};
-  if ('shares_count' in rawObj || 'sharesCount' in rawObj || 'profile_id' in rawObj) {
-    throw new ServiceError(
-      400,
-      'VALIDATION_ERROR',
-      'Não é permitido manipular contadores ou identificador de usuário no compartilhamento.',
-    );
+    rawInput && typeof rawInput === 'object' && !Array.isArray(rawInput)
+      ? (rawInput as Record<string, unknown>)
+      : {};
+  for (const key of FORBIDDEN_SHARE_KEYS) {
+    if (key in rawObj && rawObj[key] !== undefined) {
+      throw new ServiceError(
+        400,
+        'VALIDATION_ERROR',
+        'Não é permitido manipular contadores, registro ou identificadores de usuário no compartilhamento.',
+      );
+    }
   }
 
   const parsed = postShareSchema.safeParse(rawInput ?? {});
