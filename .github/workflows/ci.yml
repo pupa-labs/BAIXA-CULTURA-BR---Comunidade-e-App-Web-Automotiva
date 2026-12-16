@@ -1,8 +1,15 @@
+
 name: BaixaCulturaBR - CI
 
 on:
   push:
+    paths:
+      - "**"
+      - ".github/workflows/ci.yml"
   pull_request:
+    paths:
+      - "**"
+      - ".github/workflows/ci.yml"
   workflow_dispatch:
 
 permissions:
@@ -10,12 +17,13 @@ permissions:
 
 jobs:
   validate:
-    name: TypeScript e Build
+    name: TypeScript, Build e PWA
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
       - name: Baixar repositório
-        uses: actions/checkout@v4
+        uses: actions/checkout@v5
 
       - name: Configurar Bun
         uses: oven-sh/setup-bun@v2
@@ -30,3 +38,87 @@ jobs:
 
       - name: Gerar build de produção
         run: bun run build
+
+      - name: Validar arquivos essenciais do PWA
+        run: |
+          set -e
+
+          test -f dist/index.html
+          test -f dist/sw.js
+          test -f dist/manifest.webmanifest
+
+          echo "Arquivos essenciais do PWA encontrados."
+
+      - name: Validar manifesto PWA
+        run: |
+          bun -e '
+          import { readFileSync } from "node:fs";
+
+          const manifest = JSON.parse(
+            readFileSync("dist/manifest.webmanifest", "utf8")
+          );
+
+          const required = [
+            "name",
+            "short_name",
+            "start_url",
+            "display",
+            "icons"
+          ];
+
+          for (const field of required) {
+            if (!manifest[field]) {
+              throw new Error(`Campo ausente no manifesto: ${field}`);
+            }
+          }
+
+          for (const size of ["192x192", "512x512"]) {
+            const icon = manifest.icons.find(
+              item => item.sizes === size
+            );
+
+            if (!icon) {
+              throw new Error(`Ícone ${size} não encontrado.`);
+            }
+          }
+
+          console.log("Manifesto PWA validado.");
+          '
+
+      - name: Validar imagens essenciais offline
+        run: |
+          set -e
+
+          IMAGE_1="1000314803_6d90bbf1.png"
+          IMAGE_2="1000314846_07b284b0.png"
+
+          for image in "$IMAGE_1" "$IMAGE_2"; do
+            FILE="dist/assets/aistudio/$image"
+
+            if [ ! -f "$FILE" ]; then
+              echo "Imagem ausente: $FILE"
+              exit 1
+            fi
+
+            SIZE=$(stat -c%s "$FILE")
+
+            if [ "$SIZE" -gt 3145728 ]; then
+              echo "Imagem excede 3 MiB: $image"
+              exit 1
+            fi
+
+            if ! grep -Fq "$image" dist/sw.js; then
+              echo "Imagem não encontrada no precache: $image"
+              exit 1
+            fi
+
+            echo "Imagem validada: $image"
+          done
+
+      - name: Publicar artefato de produção
+        uses: actions/upload-artifact@v5
+        with:
+          name: baixaculturabr-production
+          path: dist/
+          if-no-files-found: error
+          retention-days: 7
