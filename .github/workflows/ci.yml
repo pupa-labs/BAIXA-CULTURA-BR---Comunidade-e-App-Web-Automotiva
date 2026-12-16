@@ -1,0 +1,32 @@
+name: BaixaCulturaBR - CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: TypeScript e Build
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Baixar repositório
+        uses: actions/checkout@v4
+
+      - name: Configurar Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.5"
+
+      - name: Instalar dependências
+        run: bun install --frozen-lockfile
+
+      - name: Validar TypeScript
+        run: bun run lint
+
+      - name: Gerar build de produção
+        run: bun run build
